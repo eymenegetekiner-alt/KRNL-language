@@ -1,462 +1,289 @@
 
 import re
-import sys
 import time
-import socket
 import urllib.request
-import urllib.parse
 import urllib.error
 from pathlib import Path
 from tkinter import Tk, filedialog
+from urllib.parse import urlparse
+
+VERSION = "2.0"
+CHUNK_SIZE = 1024
+DEFAULT_URL = "https://raw.githubusercontent.com/eymenegetekiner-alt/paint-studio/main/PS-setup-setupping-files.exe"
 
 
 class KRNLInterpreter:
-    VERSION = "1.9"
-    CHUNK_SIZE = 64 * 1024
-    MAX_SIZE = 1024 * 1024 * 1024
-
     def __init__(self):
-        self.ready = False
+        self.base = Path(__file__).resolve().parent
         self.selected_url = None
-        self.download_mode = "file"
-        self.base_dir = Path(__file__).resolve().parent
+        self.mode = None
+        self.output_dir = None
+        self.speed_limit = None
 
     def log(self, message):
-        print(f"[KRNL] {message}", flush=True)
+        print("[KRNL] " + message)
 
-    def validate_url(self, url):
-        parsed = urllib.parse.urlparse(url)
+    def error(self, message):
+        print("[KRNL ERROR] " + message)
 
-        if parsed.scheme != "https" or not parsed.netloc:
-            raise ValueError("Invalid HTTPS URL.")
+    def choose_folder(self):
+        root = Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        folder = filedialog.askdirectory(title="KRNL - Select download folder")
+        root.destroy()
+        return Path(folder) if folder else None
 
-        return parsed
+    def speedlimit(self, line):
+        pattern = r"krnl\.speedlimit\(\s*(\d+)\s*\)\s*\(\s*KB\s*\)\s*\(\s*S\s*\)"
+        match = re.fullmatch(pattern, line, re.IGNORECASE)
 
-    def select_link(self, default_url):
-        print("\n[C] Custom URL")
+        if not match:
+            self.error("Invalid speedlimit syntax.")
+            return
+
+        amount = int(match.group(1))
+        if amount <= 0:
+            self.error("Speed limit must be greater than zero.")
+            return
+
+        self.speed_limit = amount * 1024
+        self.log(f"HTML speed limit: {amount} KB/s")
+
+    def select_link(self, line):
+        match = re.search(
+            r'krnl\.link\.select\(\s*"([^"]+)"\s*\)',
+            line
+        )
+
+        if not match:
+            self.error("Invalid link selection command.")
+            return
+
+        default_url = match.group(1)
+
+        print()
+        print("[C] Custom URL")
         print("[Y] Default URL")
         print("[H] HTML Download")
 
         choice = input("Select C/Y/H: ").strip().upper()
 
         if choice == "C":
-            url = input("Enter URL: ").strip()
-            self.download_mode = "file"
+            self.selected_url = input("Enter custom URL: ").strip()
+            self.mode = "C"
 
         elif choice == "Y":
-            url = default_url
-            self.download_mode = "file"
+            self.selected_url = default_url
+            self.mode = "Y"
 
         elif choice == "H":
-            url = input("Enter HTML URL: ").strip()
-            self.download_mode = "html"
+            self.selected_url = input("Enter HTML URL: ").strip()
+            self.mode = "H"
 
         else:
-            raise ValueError("Enter C, Y or H.")
+            self.error("Invalid selection.")
+            return
 
-        self.validate_url(url)
+        if not self.selected_url.startswith(("http://", "https://")):
+            self.error("Invalid URL.")
+            self.selected_url = None
+            return
 
-        self.selected_url = url
+        self.log("Internet download opened.")
 
-        if self.download_mode == "html":
-            self.log("HTML download mode selected.")
-        else:
-            self.log("Link selected.")
+    def set_output(self, line):
+        match = re.search(r'O>>\s*"([^"]+)"', line)
 
-    def choose_folder(self):
-        root = Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
+        if match:
+            self.output_dir = Path(match.group(1)).expanduser()
+        elif "O>>" in line:
+            self.output_dir = self.choose_folder()
 
-        try:
-            folder = filedialog.askdirectory(
-                title="Choose download folder"
-            )
-        finally:
-            root.destroy()
+        if self.output_dir:
+            self.log(f"Output folder: {self.output_dir}")
 
-        if not folder:
-            raise RuntimeError("Folder selection cancelled.")
+    def download(self):
+        if not self.selected_url:
+            self.error("No URL selected.")
+            return
 
-        return Path(folder)
+        if self.output_dir is None:
+            self.output_dir = self.choose_folder()
 
-    def get_destination(self, target, filename):
-        if not target or not target.strip():
-            folder = self.choose_folder()
-        else:
-            match = re.fullmatch(
-                r"""(["'])(.*?)\1""",
-                target.strip()
-            )
+        if self.output_dir is None:
+            self.error("No output folder selected.")
+            return
 
-            if not match:
-                raise SyntaxError("Invalid O>> folder.")
-
-            folder = Path(match.group(2)).expanduser()
-
-        folder.mkdir(parents=True, exist_ok=True)
-
-        return folder / filename
-
-    def download(self, url, target):
-        if not url:
-            raise RuntimeError("No URL selected.")
-
-        parsed = self.validate_url(url)
-
-        raw_filename = Path(
-            urllib.parse.unquote(parsed.path)
-        ).name
-
-        if self.download_mode == "html":
-            if raw_filename:
-                filename = Path(raw_filename).stem + ".html"
-            else:
-                filename = "index.html"
-
-        else:
-            filename = raw_filename
-
-            if not filename:
-                raise ValueError("Filename not found in URL.")
-
-        destination = self.get_destination(
-            target,
-            filename
-        )
-
-        temporary = destination.with_name(
-            destination.name + ".part"
-        )
-
-        if destination.exists() or temporary.exists():
-            raise FileExistsError(
-                "Destination or temporary file already exists."
-            )
-
-        self.log("Connecting to download server...")
-
-        if self.download_mode == "html":
-            self.log("Downloading HTML page...")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
 
         request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "KRNL-Downloader/1.9"
-            }
+            self.selected_url,
+            headers={"User-Agent": "KRNL-Interpreter/2.0"}
         )
 
-        downloaded = 0
-        started = time.monotonic()
-        last_display = 0
-
         try:
-            with urllib.request.urlopen(
-                request,
-                timeout=15
-            ) as response:
+            self.log("Connecting to download server...")
 
-                if response.status != 200:
-                    raise RuntimeError(
-                        f"HTTP {response.status}"
-                    )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                total_header = response.headers.get("Content-Length")
+                total = int(total_header) if total_header else None
 
-                header = response.headers.get(
-                    "Content-Length"
-                )
-
-                total = int(header) if header else 0
-
-                if total > self.MAX_SIZE:
-                    raise RuntimeError(
-                        "File exceeds 1 GB."
-                    )
-
-                if total:
-                    self.log(
-                        f"File size: {total / 1048576:.2f} MB"
-                    )
+                if self.mode == "H":
+                    filename = "index.html"
+                    self.log("HTML download mode selected.")
+                    self.log("Downloading HTML page...")
                 else:
-                    self.log(
-                        "Server did not provide file size."
-                    )
+                    filename = Path(urlparse(self.selected_url).path).name
+                    if not filename:
+                        filename = "download.bin"
+                    self.log("Downloading file...")
 
-                with open(temporary, "xb") as output:
+                destination = self.output_dir / filename
+                temporary = destination.with_name(destination.name + ".part")
 
-                    while True:
-                        try:
-                            chunk = response.read(
-                                self.CHUNK_SIZE
-                            )
+                if total is None:
+                    self.log("Server did not provide file size.")
 
-                        except (
-                            TimeoutError,
-                            socket.timeout,
-                            ConnectionError,
-                            OSError
-                        ) as error:
-                            raise RuntimeError(
-                                "Not Internet [695]"
-                            ) from error
-
-                        if not chunk:
-                            break
-
-                        downloaded += len(chunk)
-
-                        if downloaded > self.MAX_SIZE:
-                            raise RuntimeError(
-                                "File exceeds 1 GB."
-                            )
-
-                        output.write(chunk)
-
-                        now = time.monotonic()
-                        elapsed = max(
-                            now - started,
-                            0.001
-                        )
-
-                        speed = (
-                            downloaded / elapsed / 1048576
-                        )
-
-                        mb = downloaded / 1048576
-
-                        if total:
-                            percent = min(
-                                downloaded / total * 100,
-                                100
-                            )
-
-                            remaining = max(
-                                total - downloaded,
-                                0
-                            ) / 1048576
-
-                            display = (
-                                f"\r[KRNL] {percent:6.2f}% | "
-                                f"{mb:.2f}/"
-                                f"{total / 1048576:.2f} MB | "
-                                f"{speed:.2f} MB/s | "
-                                f"Remaining: "
-                                f"{remaining:.2f} MB"
-                            )
-
-                        else:
-                            display = (
-                                f"\r[KRNL] ?% | "
-                                f"{mb:.2f} MB | "
-                                f"{speed:.2f} MB/s | "
-                                f"Total unknown"
-                            )
-
-                        if now - last_display >= 0.1:
-                            print(
-                                display,
-                                end="",
-                                flush=True
-                            )
-
-                            last_display = now
-
-            if total and downloaded != total:
-                raise RuntimeError(
-                    "Not Internet [695]"
-                )
-
-            if downloaded == 0:
-                raise RuntimeError(
-                    "Downloaded file is empty."
-                )
-
-            temporary.replace(destination)
-
-            print()
-
-            self.log("100.00% | Download completed.")
-            self.log(f"Saved: {destination}")
-
-            if self.download_mode == "html":
-                self.log("HTML file saved successfully.")
-
-            self.log("Downloaded file was not executed.")
-
-        except urllib.error.URLError as error:
-            if temporary.exists():
-                temporary.unlink()
-
-            raise RuntimeError(
-                "Not Internet [695]"
-            ) from error
-
-        except Exception:
-            if temporary.exists():
-                temporary.unlink()
-
-            raise
-
-    def execute(self, line):
-        line = line.strip()
-
-        if not line or line.startswith("#"):
-            return
-
-        if line == "import krnl as setup":
-            self.log("Module loaded.")
-            return
-
-        if line.startswith("setup.crl.skip.krnl:"):
-            self.log("Configuration loaded.")
-            return
-
-        if line.startswith("krnl.setup("):
-            self.log("Setup initialized.")
-            return
-
-        if line == "krnl.prepare_download":
-            self.ready = True
-            self.log("Download prepared.")
-            return
-
-        if line == "krnl.open(internet_download)":
-            if not self.ready:
-                raise RuntimeError(
-                    "Download not prepared."
-                )
-
-            self.log("Internet download opened.")
-            return
-
-        if line.startswith("krnl.link.select"):
-            match = re.fullmatch(
-                r"""krnl\.link\.select\(\s*(["'])(.*?)\1\s*\)""",
-                line
-            )
-
-            if not match:
-                raise SyntaxError(
-                    "Invalid link selection syntax."
-                )
-
-            self.select_link(match.group(2))
-            return
-
-        if line.startswith("krnl.internet.download("):
-            if not self.ready:
-                raise RuntimeError(
-                    "Download not prepared."
-                )
-
-            match = re.fullmatch(
-                r"""krnl\.internet\.download\(\s*(.*?)\s*\)\s*(?:O>>\s*(.*))?""",
-                line
-            )
-
-            if not match:
-                raise SyntaxError(
-                    "Invalid download syntax."
-                )
-
-            expression = match.group(1).strip()
-            target = match.group(2)
-
-            if expression == "krnl.link":
-                url = self.selected_url
-
-            else:
-                url_match = re.fullmatch(
-                    r"""(["'])(.*?)\1""",
-                    expression
-                )
-
-                if not url_match:
-                    raise SyntaxError("Invalid URL.")
-
-                url = url_match.group(2)
-
-            self.download(url, target)
-            return
-
-        if line == "krnl.download.exit":
-            self.ready = False
-            self.log("Download session closed.")
-            return
-
-        raise SyntaxError(
-            f"Unknown command: {line}"
-        )
-
-    def run(self):
-        source = self.base_dir / "main.krnl"
-
-        if not source.is_file():
-            print(
-                f"[KRNL ERROR] main.krnl not found: {source}"
-            )
-            return 1
-
-        self.log(f"Interpreter {self.VERSION}")
-        self.log("Running main.krnl")
-
-        try:
-            lines = source.read_text(
-                encoding="utf-8-sig"
-            ).splitlines()
-
-            for number, line in enumerate(
-                lines,
-                start=1
-            ):
+                downloaded = 0
+                start = time.monotonic()
+                last_report = start
 
                 try:
-                    self.execute(line)
+                    with open(temporary, "wb") as file:
+                        while True:
+                            chunk = response.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
 
-                except Exception as error:
+                            file.write(chunk)
+                            downloaded += len(chunk)
 
-                    if "Not Internet [695]" in str(error):
-                        print(
-                            "\n[KRNL ERROR] Not Internet [695]"
-                        )
+                            # Speed limit is exclusive to HTML mode.
+                            if self.mode == "H" and self.speed_limit:
+                                expected_time = downloaded / self.speed_limit
+                                elapsed = time.monotonic() - start
 
-                        print(
-                            "[KRNL] Download stopped."
-                        )
+                                if expected_time > elapsed:
+                                    time.sleep(expected_time - elapsed)
 
-                    else:
-                        print(
-                            f"\n[KRNL ERROR] Line "
-                            f"{number}: {error}"
-                        )
+                            now = time.monotonic()
 
-                    return 1
+                            if now - last_report >= 0.5:
+                                elapsed = max(now - start, 0.001)
+                                speed = downloaded / elapsed / 1024
 
-            self.log("Program finished.")
-            return 0
+                                if total:
+                                    percent = downloaded / total * 100
+                                    remaining = max(total - downloaded, 0)
 
-        except Exception as error:
-            print(f"[KRNL ERROR] {error}")
-            return 1
+                                    print(
+                                        f"\r[KRNL] {percent:.2f}% | "
+                                        f"{downloaded / 1048576:.2f} MB | "
+                                        f"{speed:.2f} KB/s | "
+                                        f"{remaining / 1048576:.2f} MB left",
+                                        end="",
+                                        flush=True
+                                    )
+                                else:
+                                    print(
+                                        f"\r[KRNL] ?% | "
+                                        f"{downloaded / 1048576:.2f} MB | "
+                                        f"{speed:.2f} KB/s | Total unknown",
+                                        end="",
+                                        flush=True
+                                    )
+
+                                last_report = now
+
+                    print()
+                    temporary.replace(destination)
+
+                    self.log("100.00% | Download completed.")
+                    self.log(f"Saved: {destination}")
+                    self.log("HTML file saved successfully." if self.mode == "H"
+                             else "Download saved successfully.")
+                    self.log("Downloaded file was not executed.")
+
+                except Exception:
+                    if temporary.exists():
+                        temporary.unlink()
+                    raise
+
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            self.error("Not Internet [695]")
+            self.log("Download stopped.")
+            self.log(str(exc))
+
+        finally:
+            self.selected_url = None
+            self.mode = None
+
+    def run(self):
+        print(f"[KRNL] Interpreter {VERSION}")
+        self.log("Running main.krnl")
+
+        source = self.base / "main.krnl"
+
+        if not source.exists():
+            self.error("main.krnl not found.")
+            return
+
+        self.log("Module loaded.")
+        self.log("Configuration loaded.")
+        self.log("Setup initialized.")
+        self.log("Download prepared.")
+
+        for line_number, raw in enumerate(
+            source.read_text(encoding="utf-8").splitlines(), 1
+        ):
+            line = raw.strip()
+
+            if not line or line.startswith("#"):
+                continue
+
+            if line.startswith("krnl.speedlimit"):
+                self.speedlimit(line)
+
+            elif line.startswith("krnl.link.select"):
+                self.select_link(line)
+
+            elif line.startswith("O>>"):
+                self.set_output(line)
+
+            elif line == "krnl.download.html":
+                if self.mode != "H":
+                    self.error(f"Line {line_number}: HTML mode not selected.")
+                else:
+                    self.download()
+
+            elif line in ("krnl.download", "krnl.download.start"):
+                self.download()
+
+            elif line == "krnl.download.finish":
+                self.log("Download session closed.")
+
+            elif line in (
+                "krnl.config.load",
+                "krnl.setup.init",
+                "krnl.download.prepare"
+            ):
+                continue
+
+            else:
+                self.error(f"Line {line_number}: Unknown command: {line}")
+
+        self.log("Program finished.")
+        print()
+        print("[KRNL] Exit code: 0")
 
 
 if __name__ == "__main__":
-
     try:
-        interpreter = KRNLInterpreter()
-        result = interpreter.run()
-
-        print(
-            f"\n[KRNL] Exit code: {result}"
-        )
-
+        KRNLInterpreter().run()
     except KeyboardInterrupt:
-        print(
-            "\n[KRNL] Operation cancelled."
-        )
-
-    except Exception as error:
-        print(
-            f"\n[KRNL FATAL ERROR] {error}"
-        )
+        print("\n[KRNL] Download interrupted.")
+    except Exception as exc:
+        print(f"\n[KRNL ERROR] {exc}")
 
     input("\nPress ENTER to close...")
