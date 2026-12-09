@@ -1,0 +1,16 @@
+
+import krnl as setup
+
+setup.crl.skip.krnl:true
+
+krnl.setup(krnl.setup.deactive.180)
+
+krnl.prepare_download
+
+krnl.open(internet_download)
+
+krnl.link.select("https://raw.githubusercontent.com/eymenegetekiner-alt/paint-studio/main/PS-setup-setupping-files.exe")
+
+krnl.internet.download(krnl.link) O>>
+
+krnl.download.exit
