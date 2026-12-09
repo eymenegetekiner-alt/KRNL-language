@@ -1,16 +1,15 @@
 
-import krnl as setup
+# KRNL 2.0
 
-setup.crl.skip.krnl:true
+krnl.config.load
+krnl.setup.init
+krnl.download.prepare
 
-krnl.setup(krnl.setup.deactive.180)
-
-krnl.prepare_download
-
-krnl.open(internet_download)
+krnl.speedlimit(30) (KB) (S)
 
 krnl.link.select("https://raw.githubusercontent.com/eymenegetekiner-alt/paint-studio/main/PS-setup-setupping-files.exe")
 
-krnl.internet.download(krnl.link) O>>
+O>> "C:\Users\tekin\Desktop\TEST\HTML"
 
-krnl.download.exit
+krnl.download.html
+krnl.download.finish
